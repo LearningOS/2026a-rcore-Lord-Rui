@@ -1,13 +1,16 @@
 {
-    // Prevent "can't find crate for `test`" error on no_std
-    // Ref: https://github.com/rust-lang/vscode-rust/issues/729
-    // For vscode-rust plugin users:
-    "rust.target": "riscv64gc-unknown-none-elf",
-    "rust.all_targets": false,
-    // For Rust Analyzer plugin users:
+    // Use the analyzer shipped with the kernel's dated nightly toolchain.
+    "rust-analyzer.server.path": "/home/eula/.rustup/toolchains/nightly-2024-05-02-x86_64-unknown-linux-gnu/bin/rust-analyzer",
+    "rust-analyzer.server.extraEnv": {
+        "RUSTUP_TOOLCHAIN": "nightly-2024-05-02"
+    },
+    "rust-analyzer.linkedProjects": [
+        "os/Cargo.toml",
+        "user/Cargo.toml"
+    ],
     "rust-analyzer.cargo.target": "riscv64gc-unknown-none-elf",
-    "rust-analyzer.checkOnSave.allTargets": false,
-    // "rust-analyzer.cargo.features": [
-    //     "board_qemu"
-    // ]
+    // Bare-metal no_std crates cannot use the host test harness.
+    "rust-analyzer.cargo.allTargets": false,
+    "rust-analyzer.check.allTargets": false,
+    "rust-analyzer.checkOnSave": true
 }
