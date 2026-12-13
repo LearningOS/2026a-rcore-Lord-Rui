@@ -1,6 +1,7 @@
 //! Types related to task management
 use super::TaskContext;
-use crate::config::TRAP_CONTEXT_BASE;
+use crate::config::{MAX_SYSCALL_NUM, TRAP_CONTEXT_BASE};
+use alloc::vec::Vec;
 use crate::mm::{
     kernel_stack_position, MapPermission, MemorySet, PhysPageNum, VirtAddr, KERNEL_SPACE,
 };
@@ -22,6 +23,9 @@ pub struct TaskControlBlock {
 
     /// The size(top addr) of program which is loaded from elf file
     pub base_size: usize,
+
+    /// Counts indexed by syscall number for this task.
+    pub(super) syscall_counts: Vec<usize>,
 
     /// Heap bottom
     pub heap_bottom: usize,
@@ -61,6 +65,7 @@ impl TaskControlBlock {
             memory_set,
             trap_cx_ppn,
             base_size: user_sp,
+            syscall_counts: alloc::vec![0; MAX_SYSCALL_NUM],
             heap_bottom: user_sp,
             program_brk: user_sp,
         };
@@ -82,13 +87,7 @@ impl TaskControlBlock {
         if new_brk < self.heap_bottom as isize {
             return None;
         }
-        let result = if size < 0 {
-            self.memory_set
-                .shrink_to(VirtAddr(self.heap_bottom), VirtAddr(new_brk as usize))
-        } else {
-            self.memory_set
-                .append_to(VirtAddr(self.heap_bottom), VirtAddr(new_brk as usize))
-        };
+        let result = self.memory_set.resize_heap(old_break.into(), (new_brk as usize).into());
         if result {
             self.program_brk = new_brk as usize;
             Some(old_break)

@@ -58,17 +58,31 @@ impl MemorySet {
         end_va: VirtAddr,
         permission: MapPermission,
     ) {
-        self.push(
-            MapArea::new(start_va, end_va, MapType::Framed, permission),
-            None,
-        );
+        assert!(self.try_insert_framed_area(start_va, end_va, permission));
     }
-    fn push(&mut self, mut map_area: MapArea, data: Option<&[u8]>) {
-        map_area.map(&mut self.page_table);
+    // 与 Codex 协作，按 Guide 第四章匿名映射要求检查整段，分割区域时转移剩余页帧的所有权。
+    /// Map an anonymous user region if all its pages are free.
+    pub fn try_insert_framed_area(
+        &mut self,
+        start: VirtAddr,
+        end: VirtAddr,
+        perm: MapPermission,
+    ) -> bool {
+        let area = MapArea::new(start, end, MapType::Framed, perm);
+        self.try_push(area, None).is_some()
+    }
+
+    fn push(&mut self, map_area: MapArea, data: Option<&[u8]>) {
+        self.try_push(map_area, data).expect("failed to map area");
+    }
+
+    fn try_push(&mut self, mut map_area: MapArea, data: Option<&[u8]>) -> Option<()> {
+        map_area.map_range(&mut self.page_table, map_area.vpn_range)?;
         if let Some(data) = data {
             map_area.copy_data(&mut self.page_table, data);
         }
         self.areas.push(map_area);
+        Some(())
     }
     /// Mention that trampoline is not collected by areas.
     fn map_trampoline(&mut self) {
@@ -76,7 +90,7 @@ impl MemorySet {
             VirtAddr::from(TRAMPOLINE).into(),
             PhysAddr::from(strampoline as usize).into(),
             PTEFlags::R | PTEFlags::X,
-        );
+        ).expect("out of frames mapping trampoline");
     }
     /// Without kernel stacks.
     pub fn new_kernel() -> Self {
@@ -195,16 +209,6 @@ impl MemorySet {
             ),
             None,
         );
-        // used in sbrk
-        memory_set.push(
-            MapArea::new(
-                user_stack_top.into(),
-                user_stack_top.into(),
-                MapType::Framed,
-                MapPermission::R | MapPermission::W | MapPermission::U,
-            ),
-            None,
-        );
         // map TrapContext
         memory_set.push(
             MapArea::new(
@@ -233,34 +237,71 @@ impl MemorySet {
     pub fn translate(&self, vpn: VirtPageNum) -> Option<PageTableEntry> {
         self.page_table.translate(vpn)
     }
-    /// shrink the area to new_end
-    #[allow(unused)]
-    pub fn shrink_to(&mut self, start: VirtAddr, new_end: VirtAddr) -> bool {
-        if let Some(area) = self
-            .areas
-            .iter_mut()
-            .find(|area| area.vpn_range.get_start() == start.floor())
-        {
-            area.shrink_to(&mut self.page_table, new_end.ceil());
+    /// Remove a range only if every page is mapped and user-accessible.
+    pub fn unmap_user_range(&mut self, start: VirtAddr, end: VirtAddr) -> bool {
+        let range = VPNRange::new(start.floor(), end.ceil());
+        for vpn in range {
+            let Some(pte) = self.translate(vpn) else {
+                return false;
+            };
+            if !pte.flags().contains(PTEFlags::V | PTEFlags::U) {
+                return false;
+            }
+        }
+        self.remove_mapped_pages(range);
+        true
+    }
+
+    /// Trim each intersecting area and release its data frames in the removed range.
+    fn remove_mapped_pages(&mut self, range: VPNRange) {
+        let mut right_fragment = None;
+        self.areas.retain_mut(|area| {
+            let start = area.vpn_range.get_start();
+            let end = area.vpn_range.get_end();
+            let cut_start = start.max(range.get_start());
+            let cut_end = end.min(range.get_end());
+            if cut_start >= cut_end {
+                return true;
+            }
+            for vpn in VPNRange::new(cut_start, cut_end) {
+                area.unmap_one(&mut self.page_table, vpn);
+            }
+            if cut_start == start {
+                area.vpn_range = VPNRange::new(cut_end, end);
+                return cut_end < end;
+            }
+            area.vpn_range = VPNRange::new(start, cut_start);
+            if cut_end < end {
+                // Only a cut strictly inside one area can leave two fragments.
+                right_fragment = Some(MapArea {
+                    vpn_range: VPNRange::new(cut_end, end),
+                    data_frames: area.data_frames.split_off(&cut_end),
+                    map_type: area.map_type,
+                    map_perm: area.map_perm,
+                });
+            }
             true
-        } else {
-            false
+        });
+        if let Some(area) = right_fragment {
+            self.areas.push(area);
         }
     }
 
-    /// append the area to new_end
-    #[allow(unused)]
-    pub fn append_to(&mut self, start: VirtAddr, new_end: VirtAddr) -> bool {
-        if let Some(area) = self
-            .areas
-            .iter_mut()
-            .find(|area| area.vpn_range.get_start() == start.floor())
-        {
-            area.append_to(&mut self.page_table, new_end.ceil());
-            true
-        } else {
-            false
+    /// Move the program break, allowing earlier munmap calls to leave holes in the heap.
+    pub fn resize_heap(&mut self, old_break: VirtAddr, new_break: VirtAddr) -> bool {
+        let old_end = old_break.ceil();
+        let new_end = new_break.ceil();
+        if old_end < new_end {
+            return self.try_insert_framed_area(
+                old_end.into(),
+                new_end.into(),
+                MapPermission::R | MapPermission::W | MapPermission::U,
+            );
         }
+        if new_end < old_end {
+            self.remove_mapped_pages(VPNRange::new(new_end, old_end));
+        }
+        true
     }
 }
 /// map area structure, controls a contiguous piece of virtual memory
@@ -287,20 +328,17 @@ impl MapArea {
             map_perm,
         }
     }
-    pub fn map_one(&mut self, page_table: &mut PageTable, vpn: VirtPageNum) {
-        let ppn: PhysPageNum;
+    pub fn map_one(&mut self, page_table: &mut PageTable, vpn: VirtPageNum) -> Option<()> {
+        let flags = PTEFlags::from_bits(self.map_perm.bits).unwrap();
         match self.map_type {
-            MapType::Identical => {
-                ppn = PhysPageNum(vpn.0);
-            }
+            MapType::Identical => page_table.map(vpn, PhysPageNum(vpn.0), flags)?,
             MapType::Framed => {
-                let frame = frame_alloc().unwrap();
-                ppn = frame.ppn;
+                let frame = frame_alloc()?;
+                page_table.map(vpn, frame.ppn, flags)?;
                 self.data_frames.insert(vpn, frame);
             }
         }
-        let pte_flags = PTEFlags::from_bits(self.map_perm.bits).unwrap();
-        page_table.map(vpn, ppn, pte_flags);
+        Some(())
     }
     #[allow(unused)]
     pub fn unmap_one(&mut self, page_table: &mut PageTable, vpn: VirtPageNum) {
@@ -309,10 +347,22 @@ impl MapArea {
         }
         page_table.unmap(vpn);
     }
-    pub fn map(&mut self, page_table: &mut PageTable) {
-        for vpn in self.vpn_range {
-            self.map_one(page_table, vpn);
+    fn map_range(&mut self, page_table: &mut PageTable, range: VPNRange) -> Option<()> {
+        // Check the whole range before installing its first mapping.
+        for vpn in range {
+            if page_table.translate(vpn).is_some_and(|pte| pte.is_valid()) {
+                return None;
+            }
         }
+        for vpn in range {
+            if self.map_one(page_table, vpn).is_none() {
+                for mapped in VPNRange::new(range.get_start(), vpn) {
+                    self.unmap_one(page_table, mapped);
+                }
+                return None;
+            }
+        }
+        Some(())
     }
     #[allow(unused)]
     pub fn unmap(&mut self, page_table: &mut PageTable) {
@@ -328,11 +378,10 @@ impl MapArea {
         self.vpn_range = VPNRange::new(self.vpn_range.get_start(), new_end);
     }
     #[allow(unused)]
-    pub fn append_to(&mut self, page_table: &mut PageTable, new_end: VirtPageNum) {
-        for vpn in VPNRange::new(self.vpn_range.get_end(), new_end) {
-            self.map_one(page_table, vpn)
-        }
+    pub fn append_to(&mut self, page_table: &mut PageTable, new_end: VirtPageNum) -> Option<()> {
+        self.map_range(page_table, VPNRange::new(self.vpn_range.get_end(), new_end))?;
         self.vpn_range = VPNRange::new(self.vpn_range.get_start(), new_end);
+        Some(())
     }
     /// data: start-aligned but maybe with shorter length
     /// assume that all frames were cleared before
